@@ -15,8 +15,8 @@ const canvas = document.getElementById('overlay');
 const ctx = canvas.getContext('2d');
 
 // Resolución reducida para inferencia ágil y menor consumo de memoria en móvil
-const INFER_WIDTH = 192;
-const INFER_HEIGHT = 144;
+const INFER_WIDTH = 256;
+const INFER_HEIGHT = 192;
 
 // Canvas oculto para capturar fotogramas de vídeo
 const captureCanvas = document.createElement('canvas');
@@ -46,15 +46,17 @@ function getColorForLabel(label) {
 // 1. Inicializar modelo con WebGPU si está disponible (respaldo a CPU/WASM)
 async function initModel() {
   try {
-    statusEl.textContent = 'Cargando modelo Xenova/yolos-tiny (WASM q8)...';
+    statusEl.textContent = 'Cargando modelo Xenova/yolos-tiny...';
     statusEl.style.color = '#38bdf8';
 
+    const supportsWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator;
+
     detector = await pipeline('object-detection', 'Xenova/yolos-tiny', {
-      device: 'wasm',
-      dtype: 'q8',
+      device: supportsWebGPU ? 'webgpu' : 'wasm',
+      dtype: supportsWebGPU ? 'fp32' : 'q8',
     });
 
-    statusEl.textContent = 'Modelo listo (CPU/WASM). Pulsa "Iniciar Cámara".';
+    statusEl.textContent = `Modelo listo (${supportsWebGPU ? 'WebGPU' : 'CPU/WASM'}). Pulsa "Iniciar Cámara".`;
     statusEl.style.color = '#4ade80';
     toggleBtn.disabled = false;
   } catch (error) {
