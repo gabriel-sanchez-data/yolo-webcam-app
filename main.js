@@ -14,15 +14,24 @@ const video = document.getElementById('webcam');
 const canvas = document.getElementById('overlay');
 const ctx = canvas.getContext('2d');
 
+// Resolución reducida para inferencia ágil y menor consumo de memoria en móvil
+const INFER_WIDTH = 256;
+const INFER_HEIGHT = 192;
+
 // Canvas oculto para capturar fotogramas de vídeo
 const captureCanvas = document.createElement('canvas');
+captureCanvas.width = INFER_WIDTH;
+captureCanvas.height = INFER_HEIGHT;
 const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
 
 let detector = null;
 let isRunning = false;
+let isInferring = false;
 let currentStream = null;
 let facingMode = 'environment'; // Prioriza cámara trasera en móviles
 let confidenceThreshold = parseFloat(thresholdInput.value);
+let latestPredictions = [];
+let loopTimer = null;
 
 // Colores deterministas por etiqueta
 function getColorForLabel(label) {
@@ -34,7 +43,7 @@ function getColorForLabel(label) {
   return `hsl(${hue}, 85%, 55%)`;
 }
 
-// 1. Inicializar modelo 
+// 1. Inicializar modelo con WebGPU si está disponible (respaldo a CPU/WASM)
 async function initModel() {
   try {
     statusEl.textContent = 'Cargando modelo Xenova/yolos-tiny...';
@@ -60,85 +69,103 @@ async function initModel() {
 // 2. Iniciar o detener flujo de cámara
 async function startCamera() {
   if (currentStream) {
-    currentStream.getTracks().forEach(track => track.stop());
+    currentStream.getTracks().forEach((track) => track.stop());
   }
 
   try {
     const constraints = {
       video: {
         facingMode: { ideal: facingMode },
-        width: { ideal: 640 },
-        height: { ideal: 480 }
+        width: { ideal: 640, max: 640 },
+        height: { ideal: 480, max: 480 },
       },
-      audio: false
+      audio: false,
     };
 
     currentStream = await navigator.mediaDevices.getUserMedia(constraints);
     video.srcObject = currentStream;
+    await video.play();
 
-    await new Promise((resolve) => {
-      video.onloadedmetadata = () => {
-        video.play();
-        resolve();
-      };
-    });
-
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    captureCanvas.width = video.videoWidth;
-    captureCanvas.height = video.videoHeight;
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    latestPredictions = [];
 
     isRunning = true;
     toggleBtn.textContent = 'Detener Cámara';
     switchCamBtn.disabled = false;
     statusEl.textContent = 'Detectando objetos en tiempo real...';
+    statusEl.style.color = '#38bdf8';
 
     detectLoop();
   } catch (err) {
     console.error('Error accediendo a la cámara:', err);
-    statusEl.textContent = 'No se pudo acceder a la cámara. Verifica los permisos HTTPS.';
+    statusEl.textContent = `Error de cámara: ${err.message || 'Revisa permisos HTTPS.'}`;
     statusEl.style.color = '#f87171';
   }
 }
 
 function stopCamera() {
   isRunning = false;
+
+  if (loopTimer) {
+    clearTimeout(loopTimer);
+    loopTimer = null;
+  }
+
   if (currentStream) {
-    currentStream.getTracks().forEach(track => track.stop());
+    currentStream.getTracks().forEach((track) => track.stop());
     currentStream = null;
   }
+
+  latestPredictions = [];
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   toggleBtn.textContent = 'Iniciar Cámara';
   switchCamBtn.disabled = true;
   statusEl.textContent = 'Cámara detenida.';
+  statusEl.style.color = '#38bdf8';
   fpsCounter.textContent = 'FPS: 0';
 }
 
-// 3. Bucle de inferencia en tiempo real
+// 3. Bucle de inferencia y dibujo sin saturar el dispositivo
 async function detectLoop() {
   if (!isRunning) return;
 
-  const startTime = performance.now();
+  if (!isInferring && video.readyState >= 2 && video.videoWidth > 0) {
+    isInferring = true;
 
-  // Extraer píxeles actuales del vídeo
-  captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-  const imageData = captureCtx.getImageData(0, 0, captureCanvas.width, captureCanvas.height);
-  const rawImage = new RawImage(imageData.data, captureCanvas.width, captureCanvas.height, 4);
+    try {
+      captureCtx.drawImage(video, 0, 0, INFER_WIDTH, INFER_HEIGHT);
+      const imageData = captureCtx.getImageData(0, 0, INFER_WIDTH, INFER_HEIGHT);
+      const rawImage = new RawImage(imageData.data, INFER_WIDTH, INFER_HEIGHT, 4);
 
-  // Ejecutar inferencia
-  const predictions = await detector(rawImage, {
-    threshold: confidenceThreshold,
-    percentage: true
-  });
+      const startTime = performance.now();
+      latestPredictions = await detector(rawImage, {
+        threshold: confidenceThreshold,
+        percentage: true,
+      });
+      const elapsed = performance.now() - startTime;
 
-  drawPredictions(predictions);
+      const fps = (1000 / Math.max(elapsed, 1)).toFixed(1);
+      fpsCounter.textContent = `FPS: ${fps} (${Math.round(elapsed)} ms)`;
+    } catch (err) {
+      console.error('Error en inferencia:', err);
+    } finally {
+      isInferring = false;
+    }
+  }
 
-  const elapsed = performance.now() - startTime;
-  const fps = Math.round(1000 / Math.max(elapsed, 1));
-  fpsCounter.textContent = `FPS: ${fps} (${Math.round(elapsed)} ms)`;
+  if (video.videoWidth > 0) {
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    drawPredictions(latestPredictions);
+  }
 
   if (isRunning) {
-    requestAnimationFrame(detectLoop);
+    loopTimer = setTimeout(() => {
+      requestAnimationFrame(detectLoop);
+    }, 150);
   }
 }
 
